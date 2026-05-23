@@ -1,0 +1,64 @@
+{
+  "studies": [
+    {
+      "nct_id": "LOCAL_DEIDENTIFIED_TRIAL_ID",
+      "brief_title": "De-identified local trial short title",
+      "official_title": "De-identified local trial official title",
+      "brief_summary": "De-identified trial summary. Keep retrieval-relevant information such as disease, treatment setting, drug class, and molecular biomarkers. Remove or replace non-public operational details.",
+      "detailed_description": "De-identified detailed description. Keep retrieval-relevant disease scope, treatment line, key biomarkers, and study phase where appropriate.",
+      "overall_status": "RECRUITING",
+      "start_date": "YYYY-MM-DD",
+      "completion_date": "YYYY-MM-DD",
+      "phase": "I/II",
+      "study_type": "INTERVENTIONAL",
+      "condition": [
+        "Disease name or normalized disease term"
+      ],
+      "intervention": [
+        {
+          "intervention_type": "drug",
+          "intervention_name": "De-identified study drug or treatment regimen"
+        }
+      ],
+      "gender": "FEMALE",
+      "minimum_age": "18 Years",
+      "maximum_age": "75 Years",
+      "eligibility_criteria": "De-identified full eligibility criteria text.",
+      "location": [
+        {
+          "location_name": "De-identified FUSCC or user institution site name",
+          "location_address": "De-identified address or city"
+        }
+      ],
+      "reference": [],
+      "criteria": [
+        {
+          "criterion": "De-identified inclusion criterion",
+          "sentence": "De-identified inclusion criterion",
+          "type": "inclusion",
+          "entities": []
+        },
+        {
+          "criterion": "De-identified exclusion criterion",
+          "sentence": "De-identified exclusion criterion",
+          "type": "exclusion",
+          "entities": []
+        }
+      ],
+      "extras": {
+        "source": "local_fuscc",
+        "archive_date": "YYYY-MM-DD",
+        "source_trial_ids": [
+          "DEIDENTIFIED_LOCAL_TRIAL_ID"
+        ],
+        "local_metadata": {
+          "department": "De-identified department or disease group",
+          "pi": "De-identified principal investigator or responsible clinician",
+          "sponsor": "De-identified sponsor",
+          "internal_status": "De-identified local operational status",
+          "notes": "Keep only information needed for retrieval and reproducibility. Remove contacts, phone numbers, exact internal workflows, and non-public commercial details."
+        }
+      }
+    }
+  ]
+}

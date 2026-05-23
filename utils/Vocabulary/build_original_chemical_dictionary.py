@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""
+Download and build our own chemical/drug dictionary from ChEBI + CTD Chemicals.
+
+Default sources:
+    https://ftp.ebi.ac.uk/pub/databases/chebi/ontology/chebi.obo
+    https://ctdbase.org/reports/CTD_chemicals.tsv.gz
+
+Output line format:
+    ID1,ID2||alias1|alias2|alias3
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import hashlib
+import json
+import re
+from collections import OrderedDict
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+from tqdm import tqdm
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_URL = "https://ftp.ebi.ac.uk/pub/databases/chebi/ontology/chebi.obo"
+DEFAULT_CTD_URL = "https://ctdbase.org/reports/CTD_chemicals.tsv.gz"
+DEFAULT_CACHE_DIR = REPO_ROOT / "data/vocabulary/download_cache"
+DEFAULT_OUTPUT_PATH = REPO_ROOT / "data/vocabulary/original/dict_ChemicalsDrugs.txt"
+DEFAULT_MANIFEST_PATH = REPO_ROOT / "data/vocabulary/original/manifest_dict_ChemicalsDrugs.json"
+
+SYNONYM_RE = re.compile(r'^synonym:\s+"(.*?)"')
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def repo_rel(path: Path) -> str:
+    try:
+        return str(path.relative_to(REPO_ROOT))
+    except ValueError:
+        return str(path)
+
+
+def normalize_space(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def unique_preserve(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        text = normalize_space(item)
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        result.append(text)
+    return result
+
+
+def unique_preserve_ids(items: list[str]) -> list[str]:
+    return unique_preserve(items)
+
+
+def download_file(url: str, dest: Path, force: bool) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and dest.stat().st_size > 0 and not force:
+        return
+    tmp_dest = dest.with_suffix(dest.suffix + ".part")
+    if tmp_dest.exists():
+        tmp_dest.unlink()
+
+    with requests.get(url, stream=True, timeout=120) as response:
+        response.raise_for_status()
+        total = int(response.headers.get("Content-Length", "0"))
+        with tmp_dest.open("wb") as handle, tqdm(
+            total=total if total > 0 else None,
+            unit="B",
+            unit_scale=True,
+            desc="Downloading ChEBI",
+        ) as pbar:
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                if not chunk:
+                    continue
+                handle.write(chunk)
+                pbar.update(len(chunk))
+    if tmp_dest.stat().st_size == 0:
+        tmp_dest.unlink(missing_ok=True)
+        raise RuntimeError(f"Downloaded empty file from {url}")
+    tmp_dest.replace(dest)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def pick_canonical_id(ids: list[str]) -> str:
+    for value in ids:
+        if value.startswith("MESH:"):
+            return value
+    for value in ids:
+        if value.startswith("CHEBI:"):
+            return value
+    return ids[0]
+
+
+def merge_row(store: OrderedDict[str, dict[str, list[str] | str]], ids: list[str], aliases: list[str]) -> None:
+    clean_ids = unique_preserve_ids(ids)
+    clean_aliases = unique_preserve(aliases)
+    if not clean_ids or not clean_aliases:
+        return
+
+    canonical_id = pick_canonical_id(clean_ids)
+    existing = store.get(canonical_id)
+    if existing is None:
+        store[canonical_id] = {
+            "canonical_id": canonical_id,
+            "ids": clean_ids,
+            "aliases": clean_aliases,
+        }
+        return
+
+    existing_ids = unique_preserve_ids(list(existing["ids"]) + clean_ids)
+    if canonical_id in existing_ids:
+        existing_ids = [canonical_id] + [value for value in existing_ids if value != canonical_id]
+    existing["ids"] = existing_ids
+    existing["aliases"] = unique_preserve(list(existing["aliases"]) + clean_aliases)
+
+
+def parse_obo_terms(path: Path):
+    current: dict[str, object] | None = None
+    with path.open("r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if line == "[Term]":
+                if current is not None:
+                    yield current
+                current = {"id": "", "name": "", "synonyms": [], "is_obsolete": False}
+                continue
+            if current is None:
+                continue
+            if not line:
+                continue
+            if line.startswith("id: "):
+                current["id"] = line[4:].strip()
+            elif line.startswith("name: "):
+                current["name"] = line[6:].strip()
+            elif line.startswith("is_obsolete: true"):
+                current["is_obsolete"] = True
+            elif line.startswith("synonym: "):
+                match = SYNONYM_RE.match(line)
+                if match:
+                    casted = current["synonyms"]
+                    assert isinstance(casted, list)
+                    casted.append(match.group(1))
+    if current is not None:
+        yield current
+
+
+def parse_ctd_chemical_ids(raw_id: str, raw_casrn: str, raw_pubchem_cid: str) -> list[str]:
+    ids: list[str] = []
+    if raw_id:
+        ids.append(raw_id.strip())
+    if raw_casrn and raw_casrn.strip():
+        ids.append(f"CAS:{raw_casrn.strip()}")
+    if raw_pubchem_cid and raw_pubchem_cid.strip():
+        ids.append(f"PubChemCID:{raw_pubchem_cid.strip()}")
+    return unique_preserve_ids(ids)
+
+
+def parse_ctd_chemical_aliases(raw_name: str, raw_mesh_synonyms: str, raw_ctd_synonyms: str) -> list[str]:
+    aliases: list[str] = []
+    if raw_name:
+        aliases.append(raw_name.strip())
+    if raw_mesh_synonyms:
+        aliases.extend(token.strip() for token in raw_mesh_synonyms.split("|") if token.strip())
+    if raw_ctd_synonyms:
+        aliases.extend(token.strip() for token in raw_ctd_synonyms.split("|") if token.strip())
+    return unique_preserve(aliases)
+
+
+def merge_ctd_chemicals(store: OrderedDict[str, dict[str, list[str] | str]], source_tsv_gz: Path) -> dict[str, int]:
+    total_rows = 0
+    merged_rows = 0
+    with gzip.open(source_tsv_gz, "rt", encoding="utf-8", newline="") as handle:
+        fieldnames: list[str] | None = None
+        data_lines: list[str] = []
+        expect_field_line = False
+        for raw_line in handle:
+            line = raw_line.rstrip("\n")
+            if not line:
+                continue
+            if line.startswith("# Fields:"):
+                expect_field_line = True
+                continue
+            if expect_field_line and line.startswith("#"):
+                header_text = line.lstrip("#").strip()
+                fieldnames = [token.strip() for token in header_text.split("\t")]
+                expect_field_line = False
+                continue
+            if line.startswith("#"):
+                continue
+            data_lines.append(raw_line)
+
+        if not fieldnames:
+            raise RuntimeError(f"Could not find '# Fields:' header in CTD chemical file: {source_tsv_gz}")
+
+        reader = csv.DictReader(data_lines, fieldnames=fieldnames, delimiter="\t")
+        for row in tqdm(reader, desc="Merging CTD chemicals", unit="row"):
+            total_rows += 1
+            ids = parse_ctd_chemical_ids(
+                row.get("ChemicalID", ""),
+                row.get("CasRN", ""),
+                row.get("PubChemCID", ""),
+            )
+            aliases = parse_ctd_chemical_aliases(
+                row.get("ChemicalName", ""),
+                row.get("MESHSynonyms", ""),
+                row.get("CTDCuratedSynonyms", ""),
+            )
+            if not ids or not aliases:
+                continue
+            merge_row(store, ids, aliases)
+            merged_rows += 1
+    return {
+        "total_ctd_rows_seen": total_rows,
+        "merged_ctd_rows": merged_rows,
+    }
+
+
+def build_dictionary(
+    source_url: str,
+    source_obo: Path,
+    ctd_url: str | None,
+    source_ctd_gz: Path | None,
+    output_path: Path,
+    manifest_path: Path,
+    force: bool,
+    enable_ctd_merge: bool,
+) -> dict:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if output_path.exists() and manifest_path.exists() and not force:
+        return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    total_terms = 0
+    chebi_rows = 0
+    rows: OrderedDict[str, dict[str, list[str] | str]] = OrderedDict()
+
+    tmp_output = output_path.with_suffix(output_path.suffix + ".part")
+    if tmp_output.exists():
+        tmp_output.unlink()
+
+    for term in tqdm(parse_obo_terms(source_obo), desc="Building dict_ChemicalsDrugs from ChEBI", unit="term"):
+        total_terms += 1
+        term_id = str(term["id"])
+        if not term_id.startswith("CHEBI:"):
+            continue
+        if bool(term["is_obsolete"]):
+            continue
+
+        aliases = unique_preserve([str(term["name"])] + [str(x) for x in term["synonyms"]])
+        if not aliases:
+            continue
+        merge_row(rows, [term_id], aliases)
+        chebi_rows += 1
+
+    ctd_stats = {"total_ctd_rows_seen": 0, "merged_ctd_rows": 0}
+    if enable_ctd_merge and source_ctd_gz is not None:
+        ctd_stats = merge_ctd_chemicals(rows, source_ctd_gz)
+
+    written_rows = len(rows)
+
+    with tmp_output.open("w", encoding="utf-8") as out:
+        for row in rows.values():
+            ids = list(row["ids"])
+            aliases = list(row["aliases"])
+            out.write(f"{','.join(ids)}||{'|'.join(aliases)}\n")
+
+    tmp_output.replace(output_path)
+
+    manifest = {
+        "built_at": utc_now(),
+        "source_url": source_url,
+        "source_obo": repo_rel(source_obo),
+        "source_sha256": sha256_file(source_obo),
+        "ctd_url": ctd_url if enable_ctd_merge else None,
+        "source_ctd_gz": repo_rel(source_ctd_gz) if source_ctd_gz is not None and enable_ctd_merge else None,
+        "source_ctd_sha256": sha256_file(source_ctd_gz) if source_ctd_gz is not None and enable_ctd_merge else None,
+        "output_path": repo_rel(output_path),
+        "format": "ID1,ID2||alias1|alias2|alias3",
+        "total_terms_seen": total_terms,
+        "chebi_rows_kept": chebi_rows,
+        "written_rows": written_rows,
+        "ctd_merge_enabled": enable_ctd_merge,
+        **ctd_stats,
+        "notes": "Current version uses ChEBI name/synonyms and optionally merges CTD chemical aliases and alternate IDs.",
+    }
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Build our original chemical dictionary from ChEBI.")
+    parser.add_argument("--url", default=DEFAULT_URL)
+    parser.add_argument("--ctd-url", default=DEFAULT_CTD_URL)
+    parser.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
+    parser.add_argument("--output-path", default=str(DEFAULT_OUTPUT_PATH))
+    parser.add_argument("--manifest-path", default=str(DEFAULT_MANIFEST_PATH))
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--disable-ctd-merge", action="store_true")
+    args = parser.parse_args()
+
+    cache_dir = Path(args.cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    source_obo = cache_dir / Path(args.url).name
+    source_ctd_gz = cache_dir / Path(args.ctd_url).name
+
+    download_file(args.url, source_obo, force=args.force)
+    download_file(args.ctd_url, source_ctd_gz, force=args.force)
+    manifest = build_dictionary(
+        source_url=args.url,
+        source_obo=source_obo,
+        ctd_url=args.ctd_url,
+        source_ctd_gz=source_ctd_gz,
+        output_path=Path(args.output_path),
+        manifest_path=Path(args.manifest_path),
+        force=args.force,
+        enable_ctd_merge=not args.disable_ctd_merge,
+    )
+    print(json.dumps(manifest, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

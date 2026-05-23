@@ -1,0 +1,16 @@
+--extra-index-url https://download.pytorch.org/whl/cu118
+
+python-dotenv
+openai
+requests
+torch==2.7.1+cu118
+transformers==4.57.6
+accelerate==1.8.1
+sentence-transformers==3.4.1
+tqdm
+pyarrow
+protobuf
+sentencepiece
+psycopg2-binary==2.9.11
+jieba
+bm25s
